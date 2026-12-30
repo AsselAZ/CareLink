@@ -1,6 +1,6 @@
 from enum import Enum
 
-from sqlalchemy import Boolean, String, Date
+from sqlalchemy import Boolean, String, Date, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.database import Base
@@ -15,6 +15,10 @@ class UserRole(str, Enum):
 # Datenbankmodell für einen CareLink Nutzer
 class User(Base):
     __tablename__ = "users"
+    __table_args__ = (UniqueConstraint("id", "role", name="uq_users_id_role"),)
+    helper_profile = relationship(
+        "HelperProfile", back_populates="user", uselist=False, passive_deletes="all"
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
 

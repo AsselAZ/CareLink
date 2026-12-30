@@ -4,7 +4,8 @@ from sqlalchemy.orm import Session
 
 from app.core.security import hash_password
 from app.db.database import get_db
-from app.models.user import User
+from app.models.user import User, UserRole
+from app.models.helper import HelperProfile
 from app.models.address import Address
 from app.schemas.user import UserCreate, UserProfileUpdate
 from app.services.geocoding import geocode_address
@@ -45,6 +46,9 @@ def register_user(
         role=user_data.role.value,
         birth_date=user_data.birth_date,
     )
+
+    if new_user.role == UserRole.HELPER.value:
+        new_user.helper_profile = HelperProfile()
 
     db.add(new_user)
     db.commit()
