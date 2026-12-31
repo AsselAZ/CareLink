@@ -8,7 +8,7 @@ from app.models.user import User
 from app.schemas.task import TaskCreate, TaskCategory, TaskUpdate
 from app.models.notification import Notification
 from app.services.distance import calculate_distance
-
+from app.models.assignment import Assignment, AssignmentStatus
 from sqlalchemy import select
 
 from app.models.task_details import (
@@ -35,15 +35,26 @@ def create_task(
 ):
     # Zuerst wird der allgemeine Task erstellt
     new_task = Task(
-        title=task_data.title,
-        description=task_data.description,
-        category=task_data.category.value,
-        status=TaskStatus.OPEN.value,
-        task_date=task_data.task_date,
-        start_time=task_data.start_time,
-        end_time=task_data.end_time,
-        senior_id=current_user.id,
-    )
+    title=task_data.title,
+    description=task_data.description,
+    category=task_data.category.value,
+
+    status=TaskStatus.OPEN.value,
+
+    task_date=task_data.task_date,
+    start_time=task_data.start_time,
+    end_time=task_data.end_time,
+
+    street=task_data.street,
+    house_number=task_data.house_number,
+    postal_code=task_data.postal_code,
+    city=task_data.city,
+
+    latitude=task_data.latitude,
+    longitude=task_data.longitude,
+
+    senior_id=current_user.id,
+)
 
     db.add(new_task)
 
@@ -187,30 +198,26 @@ def get_open_tasks(
     result = []
 
     for task in open_tasks:
+
         distance_km = None
 
         if (
-            current_user.address
+            current_user.address is not None
             and current_user.address.latitude is not None
             and current_user.address.longitude is not None
-            and task.senior.address
-            and task.senior.address.latitude is not None
-            and task.senior.address.longitude is not None
+            and task.latitude is not None
+            and task.longitude is not None
         ):
             distance_km = calculate_distance(
                 current_user.address.latitude,
                 current_user.address.longitude,
-                task.senior.address.latitude,
-                task.senior.address.longitude,
+                task.latitude,
+                task.longitude,
             )
-            # Wenn eine maximale Distanz angegeben ist, prüfen,
-            #  ob der Task innerhalb dieser Distanz liegt  
-        if (
-            max_distance is not None
-            and distance_km is not None
-            and distance_km > max_distance
-        ):
-            continue
+
+        if max_distance is not None:
+            if distance_km is None or distance_km > max_distance:
+                continue
 
         result.append(
             {
@@ -507,6 +514,7 @@ def withdraw_from_task(
 
 
 @router.get("/{task_id}")
+@router.get("/{task_id}")
 def get_task(
     task_id: int,
     current_user: User = Depends(get_current_user),
@@ -516,21 +524,36 @@ def get_task(
 
     if task is None:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Task wurde nicht gefunden.",
+            status_code=404,
+            detail="Hilfsanfrage nicht gefunden.",
         )
 
-    # Offene Tasks dürfen Helper sehen.
-    # Bei angenommenen/erledigten Tasks dürfen nur die beteiligten Nutzer zugreifen.
-    if task.status != TaskStatus.OPEN.value:
-        if (
-            current_user.id != task.senior_id
-            and current_user.id != task.helper_id
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Sie sind nicht an diesem Task beteiligt.",
-            )
+    assignment = db.scalar(
+        select(Assignment).where(
+            Assignment.task_id == task.id,
+            Assignment.status == AssignmentStatus.ACCEPTED.value,
+        )
+    )
+
+    is_owner = current_user.id == task.senior_id
+
+    is_assigned_helper = (
+        assignment is not None
+        and assignment.helper_id == current_user.id
+    )
+
+    is_open_for_helper = (
+        current_user.role == "helper"
+        and task.status == TaskStatus.OPEN.value
+    )
+
+    if not (is_owner or is_assigned_helper or is_open_for_helper):
+        raise HTTPException(
+            status_code=403,
+            detail="Keine Berechtigung für diese Hilfsanfrage.",
+        )
+
+    
 
     details = None
 
@@ -588,7 +611,7 @@ def get_task(
                 "difficulty": craft_details.difficulty,
             }
 
-    return {
+    result = {
         "id": task.id,
         "title": task.title,
         "description": task.description,
@@ -597,12 +620,24 @@ def get_task(
         "task_date": task.task_date,
         "start_time": task.start_time,
         "end_time": task.end_time,
-        "senior_id": task.senior_id,
-        "helper_id": task.helper_id,
-        "senior_confirmed": task.senior_confirmed,
-        "helper_confirmed": task.helper_confirmed,
+        "city": task.city,
         "details": details,
     }
+
+    if is_owner or is_assigned_helper:
+        result.update({
+            "senior_id": task.senior_id,
+            "helper_id": assignment.helper_id if assignment else None,
+            "street": task.street,
+            "house_number": task.house_number,
+            "postal_code": task.postal_code,
+            "latitude": task.latitude,
+            "longitude": task.longitude,
+            "senior_confirmed": task.senior_confirmed,
+            "helper_confirmed": task.helper_confirmed,
+        })
+
+    return result
 
 # Update a task
 @router.put("/{task_id}")
@@ -629,33 +664,54 @@ def update_task(
             detail="Dieser Task gehört nicht zu Ihnen.",
         )
 
-    # Änderungen sind nur möglich, solange noch kein Helper
-    # den Task angenommen hat
-    if task.status != TaskStatus.OPEN.value:
+        # Neue und bestehende Zeiten berücksichtigen
+    start_time = (
+        task_data.start_time
+        if task_data.start_time is not None
+        else task.start_time
+    )
+
+    end_time = (
+        task_data.end_time
+        if task_data.end_time is not None
+        else task.end_time
+    )
+
+    if end_time <= start_time:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Nur offene Tasks können bearbeitet werden.",
+            status_code=422,
+            detail="Die Endzeit muss nach der Anfangszeit liegen.",
         )
 
-    # Allgemeine Task-Daten aktualisieren
-    # Es werden nur Felder geändert, die tatsächlich
-    # vom Nutzer mitgeschickt wurden.
+    # Allgemeine Felder der Hilfsanfrage
+    allowed_fields = {
+        "title",
+        "description",
+        "task_date",
+        "start_time",
+        "end_time",
+        "street",
+        "house_number",
+        "postal_code",
+        "city",
+        "latitude",
+        "longitude",
+    }
 
-    if task_data.title is not None:
-        task.title = task_data.title
+    update_data = task_data.model_dump(
+        exclude_unset=True,
+        include=allowed_fields,
+    )
 
-    if task_data.description is not None:
-        task.description = task_data.description
+    for field, value in update_data.items():
 
-    if task_data.task_date is not None:
-        task.task_date = task_data.task_date
+        if value is None and field != "description":
+            raise HTTPException(
+                status_code=422,
+                detail=f"Das Feld {field} darf nicht leer sein.",
+            )
 
-    if task_data.start_time is not None:
-        task.start_time = task_data.start_time
-
-    if task_data.end_time is not None:
-        task.end_time = task_data.end_time
-
+        setattr(task, field, value)
     # Kategoriespezifische Daten aktualisieren
     # Je nach Kategorie liegen die Zusatzinformationen
     # in einer eigenen Detailtabelle

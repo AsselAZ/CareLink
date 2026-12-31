@@ -1,132 +1,163 @@
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import select, func
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 
-from app.api.dependencies import get_current_user
+from app.api.dependencies import require_senior, get_current_user
 from app.db.database import get_db
 from app.models.rating import Rating
 from app.models.task import Task, TaskStatus
+from app.models.assignment import Assignment, AssignmentStatus
 from app.models.user import User
-from app.schemas.rating import RatingCreate
 from app.models.notification import Notification
-from app.models import notification
+from app.schemas.rating import RatingCreate
 
 
-router = APIRouter(
-    tags=["Ratings"],
-)
+router = APIRouter(tags=["Ratings"])
 
 
+# Bewertung abgeben
 @router.post("/{task_id}/rating", status_code=status.HTTP_201_CREATED)
 def create_rating(
     task_id: int,
     rating_data: RatingCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_senior),
     db: Session = Depends(get_db),
 ):
     task = db.get(Task, task_id)
 
     if task is None:
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Task wurde nicht gefunden.",
+            status_code=404,
+            detail="Hilfsanfrage nicht gefunden.",
+        )
+
+    if task.senior_id != current_user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="Sie dürfen diese Hilfsanfrage nicht bewerten.",
         )
 
     if task.status != TaskStatus.DONE.value:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Nur erledigte Tasks können bewertet werden.",
+            status_code=400,
+            detail="Die Hilfsleistung ist noch nicht abgeschlossen.",
         )
 
-    if current_user.id == task.senior_id:
-        reviewed_user_id = task.helper_id
-
-    elif current_user.id == task.helper_id:
-        reviewed_user_id = task.senior_id
-
-    else:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Sie waren an diesem Task nicht beteiligt.",
+    assignment = db.scalar(
+        select(Assignment).where(
+            Assignment.task_id == task.id,
+            Assignment.status == AssignmentStatus.ACCEPTED.value,
         )
+    )
 
-    if reviewed_user_id is None:
+    if assignment is None:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Für diesen Task gibt es keinen Helfer.",
+            status_code=400,
+            detail="Keine angenommene Vermittlung gefunden.",
         )
 
     existing_rating = db.scalar(
         select(Rating).where(
-            Rating.task_id == task.id,
-            Rating.reviewer_id == current_user.id,
+            Rating.assignment_id == assignment.id
         )
     )
 
-    if existing_rating:
+    if existing_rating is not None:
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Sie haben diesen Task bereits bewertet.",
+            status_code=409,
+            detail="Diese Vermittlung wurde bereits bewertet.",
         )
 
     new_rating = Rating(
-        task_id=task.id,
-        reviewer_id=current_user.id,
-        reviewed_user_id=reviewed_user_id,
+        assignment_id=assignment.id,
         stars=rating_data.stars,
         comment=rating_data.comment,
     )
 
-    db.add(new_rating)
     notification = Notification(
-    user_id=reviewed_user_id,
-    message=f"Sie haben für den Task '{task.title}' eine neue Bewertung erhalten.",
-)
+        user_id=assignment.helper_id,
+        message=(
+            f"Sie haben für die Hilfsanfrage "
+            f"'{task.title}' eine neue Bewertung erhalten."
+        ),
+    )
 
+    db.add(new_rating)
     db.add(notification)
-    db.commit()
+
+    try:
+        db.commit()
+
+    except IntegrityError as exc:
+        db.rollback()
+
+        if getattr(
+            getattr(exc.orig, "diag", None),
+            "constraint_name",
+            None,
+        ) == "uq_rating_assignment":
+            raise HTTPException(
+                status_code=409,
+                detail="Diese Vermittlung wurde bereits bewertet.",
+            ) from exc
+
+        raise
+
     db.refresh(new_rating)
 
     return new_rating
 
-#ratings for a specific user all of them
+
+# Bewertungen eines Helfers abrufen
 @router.get("/users/{user_id}/ratings")
 def get_user_ratings(
     user_id: int,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    ratings = db.scalars(
-        select(Rating).where(
-            Rating.reviewed_user_id == user_id
+    ratings = db.execute(
+        select(
+            Rating.stars,
+            Rating.comment,
+            Rating.created_at,
         )
-    ).all()
+        .join(
+            Assignment,
+            Rating.assignment_id == Assignment.id,
+        )
+        .where(Assignment.helper_id == user_id)
+        .order_by(Rating.created_at.desc())
+    ).mappings().all()
 
     return ratings
 
-#ratings summary for a specific user also durchschnitt
+
+# Bewertungsdurchschnitt eines Helfers
 @router.get("/users/{user_id}/rating-summary")
 def get_user_rating_summary(
     user_id: int,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    ratings = db.scalars(
-        select(Rating).where(
-            Rating.reviewed_user_id == user_id
+    average, count = db.execute(
+        select(
+            func.avg(Rating.stars),
+            func.count(Rating.id),
         )
-    ).all()
-
-    if not ratings:
-        return {
-            "user_id": user_id,
-            "average_rating": None,
-            "rating_count": 0,
-        }
-
-    total = sum(rating.stars for rating in ratings)
-    average = total / len(ratings)
+        .join(
+            Assignment,
+            Rating.assignment_id == Assignment.id,
+        )
+        .where(Assignment.helper_id == user_id)
+    ).one()
 
     return {
         "user_id": user_id,
-        "average_rating": round(average, 2),
-        "rating_count": len(ratings),
+        "average_rating": (
+            round(float(average), 2)
+            if average is not None
+            else None
+        ),
+        "rating_count": count,
     }
