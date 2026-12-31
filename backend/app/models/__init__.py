@@ -11,3 +11,4 @@ from app.models.task_details import (
     CraftDetails,
 )
 from app.models.helper import Availability, Category, HelperCategory, HelperProfile
+from app.models.assignment import Assignment

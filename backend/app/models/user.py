@@ -4,6 +4,7 @@ from sqlalchemy import Boolean, String, Date, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.database import Base
+from datetime import date
 
 
 # Rollen, die ein Nutzer in CareLink haben kann
@@ -24,7 +25,10 @@ class User(Base):
 
     first_name: Mapped[str] = mapped_column(String(100))
     last_name: Mapped[str] = mapped_column(String(100))
-    birth_date: Mapped[Date] = mapped_column(Date)
+    birth_date: Mapped[date | None] = mapped_column(
+    Date,
+    nullable=True,
+    )
 
     email: Mapped[str] = mapped_column(
         String(255),
