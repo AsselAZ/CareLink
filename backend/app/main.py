@@ -2,7 +2,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import app.models
 
-
+from app.api.assignments import router as assignments_router
 from app.api.users import router as users_router
 from app.api.auth import router as auth_router
 from app.api.tasks import router as tasks_router
@@ -16,7 +16,7 @@ from app.api.messages import router as messages_router
 app = FastAPI(
     title="CareLink API"
 )
-
+app.include_router(assignments_router)
 # Fügt CORS-Middleware hinzu, um Cross-Origin-Requests zu erlauben. also locla : 3000 undd local : 8000
 app.add_middleware(
     CORSMiddleware,
@@ -36,6 +36,7 @@ def root():
 # User-Routen mit der Hauptanwendung verbinden
 app.include_router(users_router)
 app.include_router(auth_router)
+app.include_router(assignments_router)
 app.include_router(tasks_router)
 app.include_router(ratings_router)
 app.include_router(notifications_router)
