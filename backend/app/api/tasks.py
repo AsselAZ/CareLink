@@ -330,6 +330,7 @@ def get_task(
     if is_owner or is_assigned_helper:
         result.update({
             "senior_id": task.senior_id,
+            "assignment_id": assignment.id if assignment else None,
             "helper_id": assignment.helper_id if assignment else None,
             "street": task.street,
             "house_number": task.house_number,
